@@ -22,11 +22,11 @@ def row_to_graph(row):
 
     node_id_to_idx = {node["node_id"]: idx for idx, node in enumerate(nodes)}
 
-    edges = json.loads(row["edges"])
+    edges = json.loads(row["board_edges"])
     edge_pairs = [(node_id_to_idx[a], node_id_to_idx[b]) for a, b in edges]
     edges_pairs = list(set(edge_pairs + [(b, a) for a, b in edge_pairs]))
 
-    edge_index = torch.tensor(edge_pairs, dtype=torch.long).t().contiguous()
+    edge_index = torch.tensor(edges_pairs, dtype=torch.long).t().contiguous()
 
     winning_settlements = json.loads(row["winning_player_initial_settlements"])
 
@@ -53,3 +53,5 @@ def load_graphs(csv_path):
         graph = row_to_graph(row)
         graph.board_id = int(row["board_id"])  # keeping ID for grouped data splitting later
         graphs.append(graph)
+
+    return graphs
