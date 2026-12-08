@@ -1,57 +1,198 @@
-import pandas as pd
 import json
-import torch
 
+import pandas as pd
+import torch
 from torch_geometric.data import Data
 
+
+NUM_PLAYERS = 4
+NUM_DRAFT_TURNS = 2 * NUM_PLAYERS
+BASE_NODE_FEATURES = (
+    "production_wood",
+    "production_brick",
+    "production_ore",
+    "production_sheep",
+    "production_wheat",
+    "port_wood",
+    "port_brick",
+    "port_ore",
+    "port_sheep",
+    "port_wheat",
+    "port_three_to_one",
+)
+COUNTERFACTUAL_COLUMNS = {
+    "board_id",
+    "board_seed",
+    "draft_order",
+    "focal_seat",
+    "continuation_policy",
+    "rollouts_per_action",
+    "prefix_settlements",
+    "board_nodes",
+    "board_edges",
+    "candidate_results",
+}
+
+
+def _read_json_list(row, column):
+    value = json.loads(row[column])
+    if not isinstance(value, list):
+        raise ValueError(f"{column} must contain a JSON list")
+    return value
+
+
 def row_to_graph(row):
-    """Convert a row of the DataFrame to a PyTorch Geometric Data object."""
-    # Convert JSON strings to Python objects
-    nodes = json.loads(row["board_nodes"])
-    nodes = sorted(nodes, key=lambda n:n["node_id"])
-    feature_names = [
-        key for key in nodes[0]
-        if key != "node_id"
-    ]
+    """Convert one board/turn counterfactual record into a node-scoring graph."""
+    nodes = _read_json_list(row, "board_nodes")
+    if not nodes:
+        raise ValueError("board_nodes cannot be empty")
 
-    x = torch.tensor(
-        [[node[name] for name in feature_names]
-        for node in nodes],
-        dtype=torch.float
+    node_ids = [int(node["node_id"]) for node in nodes]
+    if len(set(node_ids)) != len(node_ids):
+        raise ValueError("board_nodes contains duplicate node IDs")
+    node_id_to_idx = {node_id: idx for idx, node_id in enumerate(node_ids)}
+    n_nodes = len(nodes)
+
+    missing_features = set(BASE_NODE_FEATURES) - set(nodes[0])
+    if missing_features:
+        raise ValueError(f"board_nodes is missing features: {sorted(missing_features)}")
+    base_x = torch.tensor(
+        [[float(node[name]) for name in BASE_NODE_FEATURES] for node in nodes],
+        dtype=torch.float32,
     )
 
-    node_id_to_idx = {node["node_id"]: idx for idx, node in enumerate(nodes)}
+    edge_pairs = set()
+    neighbors = [[] for _ in range(n_nodes)]
+    for edge in _read_json_list(row, "board_edges"):
+        if len(edge) != 2:
+            raise ValueError(f"Invalid board edge: {edge}")
+        source_id, target_id = map(int, edge)
+        if source_id not in node_id_to_idx or target_id not in node_id_to_idx:
+            raise ValueError(f"board_edges refers to an unknown node: {edge}")
+        source, target = node_id_to_idx[source_id], node_id_to_idx[target_id]
+        if source == target:
+            raise ValueError(f"board_edges contains a self edge: {edge}")
+        edge_pairs.add((source, target))
+        edge_pairs.add((target, source))
+        neighbors[source].append(target)
+        neighbors[target].append(source)
 
-    edges = json.loads(row["board_edges"])
-    edge_pairs = [(node_id_to_idx[a], node_id_to_idx[b]) for a, b in edges]
-    edges_pairs = list(set(edge_pairs + [(b, a) for a, b in edge_pairs]))
+    edge_index = torch.tensor(sorted(edge_pairs), dtype=torch.long).t().contiguous()
+    if not edge_pairs:
+        edge_index = torch.empty((2, 0), dtype=torch.long)
 
-    edge_index = torch.tensor(edges_pairs, dtype=torch.long).t().contiguous()
+    draft_order = int(row["draft_order"])
+    focal_seat = int(row["focal_seat"])
+    if not 0 <= draft_order < NUM_DRAFT_TURNS:
+        raise ValueError(f"draft_order must be between 0 and {NUM_DRAFT_TURNS - 1}")
+    if not 0 <= focal_seat < NUM_PLAYERS:
+        raise ValueError(f"focal_seat must be between 0 and {NUM_PLAYERS - 1}")
 
-    winning_settlements = json.loads(row["winning_player_initial_settlements"])
+    prefix = sorted(
+        _read_json_list(row, "prefix_settlements"),
+        key=lambda placement: int(placement["order"]),
+    )
+    if len(prefix) != draft_order:
+        raise ValueError(
+            f"draft_order {draft_order} has {len(prefix)} prefix settlements"
+        )
 
-    # 1 = selected by the player that won the game, 0 = not selected by the winning player
-    y = torch.tensor(
-        [1 if node["node_id"] in winning_settlements else 0 for node in nodes],
-        dtype=torch.long
+    prior_owners = torch.zeros((n_nodes, NUM_PLAYERS), dtype=torch.float32)
+    occupied = torch.zeros(n_nodes, dtype=torch.bool)
+    for placement in prefix:
+        node_id = int(placement["node_id"])
+        seat = int(placement["seat"])
+        if node_id not in node_id_to_idx:
+            raise ValueError(f"prefix_settlements refers to unknown node {node_id}")
+        if not 0 <= seat < NUM_PLAYERS:
+            raise ValueError(f"Invalid seat in prefix_settlements: {seat}")
+        idx = node_id_to_idx[node_id]
+        if occupied[idx]:
+            raise ValueError(f"Multiple prefix settlements occupy node {node_id}")
+        relative_seat = (seat - focal_seat) % NUM_PLAYERS
+        prior_owners[idx, relative_seat] = 1.0
+        occupied[idx] = True
+
+    blocked = occupied.clone()
+    for idx in occupied.nonzero().flatten().tolist():
+        blocked[neighbors[idx]] = True
+
+    draft_feature = torch.full(
+        (n_nodes, 1),
+        draft_order / (NUM_DRAFT_TURNS - 1),
+        dtype=torch.float32,
+    )
+    x = torch.cat(
+        (
+            base_x,
+            prior_owners,
+            blocked.to(torch.float32).unsqueeze(1),
+            draft_feature,
+        ),
+        dim=1,
     )
 
+    candidate_mask = torch.zeros(n_nodes, dtype=torch.bool)
+    label_mask = torch.zeros(n_nodes, dtype=torch.bool)
+    y = torch.zeros(n_nodes, dtype=torch.float32)
+    sample_weight = torch.zeros(n_nodes, dtype=torch.float32)
+    seen_candidates = set()
+    for candidate in _read_json_list(row, "candidate_results"):
+        node_id = int(candidate["node_id"])
+        if node_id not in node_id_to_idx:
+            raise ValueError(f"candidate_results refers to unknown node {node_id}")
+        if node_id in seen_candidates:
+            raise ValueError(f"candidate_results duplicates node {node_id}")
+        seen_candidates.add(node_id)
+        idx = node_id_to_idx[node_id]
+        if blocked[idx]:
+            raise ValueError(f"Candidate node {node_id} is blocked by the prefix")
+        candidate_mask[idx] = True
 
+        completed = int(candidate["completed_rollouts"])
+        wins = int(candidate["wins"])
+        if completed < 0 or wins < 0 or wins > completed:
+            raise ValueError(f"Invalid rollout counts for candidate node {node_id}")
+        if completed:
+            y[idx] = wins / completed
+            sample_weight[idx] = completed
+            label_mask[idx] = True
 
-    # create graph
-    graph = Data(x=x, edge_index=edge_index, y=y)
-    return graph
+    if not candidate_mask.any():
+        raise ValueError("candidate_results contains no legal candidate spots")
+
+    return Data(
+        x=x,
+        edge_index=edge_index,
+        y=y,
+        candidate_mask=candidate_mask,
+        label_mask=label_mask,
+        sample_weight=sample_weight,
+        node_ids=torch.tensor(node_ids, dtype=torch.long),
+        board_id=int(row["board_id"]),
+        board_seed=int(row["board_seed"]),
+        draft_order=draft_order,
+        continuation_policy=str(row["continuation_policy"]),
+    )
 
 
 def load_graphs(csv_path):
-    """Load graphs from a CSV file and return a list of PyTorch Geometric Data objects."""
-    df = pd.read_csv(csv_path)
-    graphs = []
-    for _, row in df.iterrows():
-        if pd.isna(row["winner_seat"]):
-            continue  # skip rows with NaN winner_seat, shouldn't happen but just in case
-        graph = row_to_graph(row)
-        graph.board_id = int(row["board_id"])  # keeping ID for grouped data splitting later
-        graphs.append(graph)
+    """Load one graph per board/turn state from the counterfactual CSV."""
+    frame = pd.read_csv(csv_path)
+    missing_columns = COUNTERFACTUAL_COLUMNS - set(frame.columns)
+    if missing_columns:
+        raise ValueError(
+            f"{csv_path} is missing counterfactual columns: {sorted(missing_columns)}"
+        )
+    if frame.empty:
+        raise ValueError(f"No counterfactual states found in {csv_path}")
+    if frame.duplicated(["board_id", "draft_order"]).any():
+        raise ValueError(f"{csv_path} contains duplicate board/turn states")
+    if frame["continuation_policy"].nunique(dropna=False) != 1:
+        raise ValueError("Counterfactual data mixes continuation policies")
+    if frame["rollouts_per_action"].nunique(dropna=False) != 1:
+        raise ValueError("Counterfactual data mixes rollout counts")
+    if frame.groupby("board_id")["board_seed"].nunique().gt(1).any():
+        raise ValueError("A board_id maps to multiple board seeds")
 
-    return graphs
+    return [row_to_graph(row) for _, row in frame.iterrows()]
