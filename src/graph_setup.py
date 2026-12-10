@@ -117,17 +117,36 @@ def row_to_graph(row):
     for idx in occupied.nonzero().flatten().tolist():
         blocked[neighbors[idx]] = True
 
-    draft_feature = torch.full(
-        (n_nodes, 1),
-        draft_order / (NUM_DRAFT_TURNS - 1),
-        dtype=torch.float32,
-    )
+    # Draft position is context, not a decision: the value of a spot depends on
+    # which pick this is, so it is given as a one-hot (the seat follows from it).
+    draft_onehot = torch.zeros((n_nodes, NUM_DRAFT_TURNS), dtype=torch.float32)
+    draft_onehot[:, draft_order] = 1.0
+
+    # What each side already owns. The focal player is relative seat 0. These are
+    # repeated on every node so a spot can be judged against what is still needed,
+    # even when the settlements are more than one graph layer away.
+    focal_nodes = prior_owners[:, 0] > 0
+    opponent_nodes = prior_owners[:, 1:].sum(dim=1) > 0
+    my_totals = base_x[focal_nodes].sum(dim=0)
+    opponent_totals = base_x[opponent_nodes].sum(dim=0)
+
+    # Simple summaries of the spot itself.
+    production_cols = [
+        i for i, name in enumerate(BASE_NODE_FEATURES) if name.startswith("production_")
+    ]
+    total_pips = base_x[:, production_cols].sum(dim=1, keepdim=True)
+    n_resources = (base_x[:, production_cols] > 0).sum(dim=1, keepdim=True).to(torch.float32)
+
     x = torch.cat(
         (
-            base_x,
-            prior_owners,
-            blocked.to(torch.float32).unsqueeze(1),
-            draft_feature,
+            base_x,                                      # 11: spot production and ports
+            prior_owners,                                # 4: owner of a taken spot, relative to focal
+            blocked.to(torch.float32).unsqueeze(1),      # 1: occupied or next to a settlement
+            draft_onehot,                                # 8: which pick of the draft this is
+            total_pips,                                  # 1: total production of the spot
+            n_resources,                                 # 1: number of distinct resources
+            my_totals.expand(n_nodes, -1),               # 11: production and ports I already have
+            opponent_totals.expand(n_nodes, -1),         # 11: production and ports opponents have
         ),
         dim=1,
     )
